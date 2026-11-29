@@ -1,0 +1,86 @@
+name: Проверка сервера снаружи
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency: health
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Проверить fantask.ru
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ADMIN_TG_ID: ${{ secrets.ADMIN_TG_ID }}
+        run: |
+          set -u
+          label='сервер молчит'
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$ADMIN_TG_ID" ]; then
+            echo "::warning::Нет секретов TELEGRAM_BOT_TOKEN или ADMIN_TG_ID. Проверка не работает. Запустите deploy/set-bug-keys.sh."
+            exit 0
+          fi
+
+          # Токен бота идёт в curl через stdin (-K -), в списке процессов его нет.
+          notify() {
+            printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" \
+              | curl -fsS --max-time 20 -K - \
+                --data-urlencode "chat_id=$ADMIN_TG_ID" \
+                --data-urlencode "parse_mode=HTML" \
+                --data-urlencode "text=$1" >/dev/null
+          }
+          check() { curl -fsS --max-time 20 https://fantask.ru/api/health >/dev/null; }
+
+          first_fail="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ok=0
+          if check; then
+            ok=1
+          else
+            sleep 120
+            if check; then ok=1; fi
+          fi
+
+          # Сбой gh не должен остановить скрипт до notify (шаг идёт под bash -e): без списка задач считаем, что открытой нет.
+          if ! open_number="$(gh issue list --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')"; then
+            echo "::warning::Не удалось получить список задач GitHub."
+            open_number=""
+          fi
+
+          if [ "$ok" = 1 ]; then
+            if [ -n "$open_number" ]; then
+              since_iso="$(gh issue view "$open_number" --json body --jq .body | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z' | head -1 || true)"
+              now_msk="$(TZ=Europe/Moscow date +%H:%M)"
+              since_msk=""
+              if [ -n "$since_iso" ]; then since_msk="$(TZ=Europe/Moscow date -d "$since_iso" +%H:%M || true)"; fi
+              # Задачу закрываем только после отправки: при сбое следующий запуск повторит.
+              if ! notify "✅ <b>Fantask снова отвечает</b>
+          Не отвечал с ${since_msk:-неизвестно когда} до ${now_msk}."; then
+                echo "::error::Сообщение в Telegram не ушло. Задача остаётся открытой, повторю через 15 минут."
+                exit 1
+              fi
+              gh issue close "$open_number" --comment "Сервер снова отвечает."
+            fi
+            exit 0
+          fi
+
+          echo "::error::fantask.ru/api/health не ответил два раза подряд."
+          if [ -z "$open_number" ]; then
+            fail_msk="$(TZ=Europe/Moscow date -d "$first_fail" +%H:%M)"
+            # Задачу создаём только после отправки: при сбое следующий запуск повторит.
+            if ! notify "🐞 <b>Fantask не отвечает</b>
+          Не ответил на две проверки подряд, первая — в ${fail_msk}. Проверяю раз в 15 минут."; then
+              echo "::error::Сообщение в Telegram не ушло. Задачу не создаю, повторю через 15 минут."
+              exit 1
+            fi
+            gh issue create --title 'Fantask не отвечает' --label "$label" \
+              --body "Первая неудача: $first_fail"
+          fi
